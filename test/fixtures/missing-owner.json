@@ -1,0 +1,9 @@
+{
+  "types": {
+    "Person": {},
+    "Token": { "relations": { "owner": "Person" } }
+  },
+  "entities": {
+    "key": { "type": "Token", "relations": { "owner": "previous" } }
+  }
+}

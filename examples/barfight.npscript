@@ -1,0 +1,123 @@
+{
+  "name": "Barfight",
+  "version": "0.1.0",
+  "priorities": { "human": 10, "goblin": 20, "bartender": 30 },
+
+  "functions": {
+    "distance": {
+      "params": { "actor": "Animate", "x": "Number", "y": "Number" },
+      "calc": "max(abs(actor.x - x), abs(actor.y - y))"
+    },
+    "inReach": {
+      "params": { "actor": "Animate", "target": "Animate" },
+      "when": "actor.standing && target.standing && actor.bar == target.bar && distance(actor, target.x, target.y) == 1"
+    },
+    "stepCost": {
+      "params": { "bar": "Bar", "x": "Number", "y": "Number" },
+      "calc": "x == floor(x) && y == floor(y) && y >= 0 && y < count(bar.tiles) ? get(bar.tiles[y], x, 0) : 0"
+    },
+    "isFree": {
+      "params": { "bar": "Bar", "x": "Number", "y": "Number" },
+      "when": "stepCost(bar, x, y) > 0 && !any(bar.fighters, f => f.x == x && f.y == y)"
+    }
+  },
+
+  "types": {
+    "Animate": {
+      "abstract": true,
+      "fields": {
+        "STR": { "default": 3, "min": 1, "max": 10 },
+        "HP_max": { "calc": "10 + self.STR * 2" },
+        "HP": { "min": 0, "max": "self.HP_max" },
+        "standing": { "type": "Boolean", "calc": "self.HP > 0" },
+        "ATK": { "calc": "1 + floor(self.STR / 3)" },
+        "AP_max": 4,
+        "AP": { "min": 0, "max": "self.AP_max" },
+        "x": { "type": "Number" },
+        "y": { "type": "Number" }
+      },
+      "relations": { "bar": "Bar" },
+      "triggers": {
+        "RefillAP": { "event": "turn_start", "do": ["self.AP = self.AP_max"] }
+      },
+      "actions": {
+        "Move.Walk": {
+          "params": { "x": "Number", "y": "Number" },
+          "when": "self.standing && distance(self, x, y) == 1 && isFree(self.bar, x, y)",
+          "cost": { "AP": "stepCost(self.bar, x, y)" },
+          "do": ["self.x = x", "self.y = y"]
+        }
+      }
+    },
+
+    "Human": {
+      "extends": "Animate",
+      "turnPriority": "human",
+      "fields": { "STR": 5, "ALC": 1 },
+      "actions": {
+        "Attack.Punch": {
+          "params": { "target": "Animate" },
+          "when": "inReach(self, target)",
+          "cost": { "AP": 2 },
+          "do": ["target.HP -= trunc((roll('1d6') + self.ATK) * self.ALC)"]
+        }
+      }
+    },
+
+    "Goblin": {
+      "extends": "Animate",
+      "turnPriority": "goblin",
+      "actions": {
+        "Attack.Bite": {
+          "params": { "target": "Animate" },
+          "when": "inReach(self, target)",
+          "cost": { "AP": 2 },
+          "do": [
+            {
+              "let": { "crit": "roll('1d20') == 20", "damage": "roll('1d6') + self.ATK" },
+              "do": [
+                "target.HP -= crit ? damage * 2 : damage",
+                { "if": "crit", "then": ["log('Крит!')"] }
+              ]
+            }
+          ]
+        }
+      }
+    },
+
+    "Bartender": {
+      "extends": "Human",
+      "turnPriority": "bartender",
+      "fields": { "STR": 7 }
+    },
+
+    "Bar": {
+      "fields": { "tiles": { "type": "List<List<Number>>" } },
+      "relations": { "fighters": "Set<Animate>" }
+    }
+  },
+
+  "entities": {
+    "human": { "type": "Human", "fields": { "x": 1, "y": 1 }, "relations": { "bar": "pub" } },
+    "goblin": { "type": "Goblin", "fields": { "x": 3, "y": 4 }, "relations": { "bar": "pub" } },
+    "bartender": { "type": "Bartender", "fields": { "x": 1, "y": 8 }, "relations": { "bar": "pub" } },
+    "pub": {
+      "type": "Bar",
+      "relations": { "fighters": ["human", "goblin", "bartender"] },
+      "fields": {
+        "tiles": [
+          [0, 0, 1, 0, 0],
+          [1, 1, 1, 1, 1],
+          [1, 2, 1, 1, 1],
+          [1, 1, 1, 0, 1],
+          [1, 1, 1, 1, 1],
+          [1, 1, 2, 1, 1],
+          [1, 1, 1, 1, 1],
+          [0, 0, 0, 1, 1],
+          [1, 1, 1, 1, 1],
+          [0, 0, 0, 0, 0]
+        ]
+      }
+    }
+  }
+}

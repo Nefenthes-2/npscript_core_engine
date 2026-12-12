@@ -1,0 +1,63 @@
+{
+  "name": "NPScript",
+  "scopeName": "source.npscript",
+  "patterns": [
+    { "include": "#rules" },
+    { "match": "\"(?:Number|String|Boolean|Null|(?:List|Map|Set|EntityRef)<[^\"\\n]*>)\\??\"", "name": "support.type.npscript" },
+    { "match": "\"(?:\\\\.|[^\"\\\\])*\"", "name": "string.quoted.double.npscript" }
+  ],
+  "repository": {
+    "rules": {
+      "patterns": [
+        {
+          "begin": "(\"(?:calc|when|if|for_each|min|max)\")\\s*:\\s*\"",
+          "beginCaptures": { "1": { "name": "keyword.control.npscript" } },
+          "end": "\"|$",
+          "patterns": [{ "include": "#expression" }]
+        },
+        {
+          "begin": "(\"(?:do|then|else|on_apply|on_tick|on_expire)\")\\s*:\\s*\\[",
+          "beginCaptures": { "1": { "name": "keyword.control.npscript" } },
+          "end": "\\]",
+          "patterns": [{ "include": "#body" }]
+        },
+        {
+          "begin": "(\"(?:let|cost)\")\\s*:\\s*\\{",
+          "beginCaptures": { "1": { "name": "keyword.control.npscript" } },
+          "end": "\\}",
+          "patterns": [{ "include": "#body" }]
+        },
+        { "match": "\"(?:calc|when|do|if|then|else|let|cost|for_each|as|on_apply|on_tick|on_expire|extends|abstract|grantTo)\"(?=\\s*:)", "name": "keyword.control.npscript" },
+        { "match": "\"(?:types|fields|functions|actions|relations|priorities|entities|enums|structs|params|returns|statuses|grants|triggers|modifiers|turnPriority|priority|event|type|default|min|max|constant|duration|reapply|maxStacks)\"(?=\\s*:)", "name": "storage.type.npscript" },
+        { "match": "\"(?:\\\\.|[^\"\\\\])*\"(?=\\s*:)", "name": "variable.other.property.npscript" },
+        { "include": "#literals" }
+      ]
+    },
+    "body": {
+      "patterns": [
+        { "include": "#rules" },
+        { "begin": "\"", "end": "\"|$", "patterns": [{ "include": "#expression" }] },
+        { "begin": "\\[", "end": "\\]", "patterns": [{ "include": "#body" }] },
+        { "begin": "\\{", "end": "\\}", "patterns": [{ "include": "#body" }] }
+      ]
+    },
+    "expression": {
+      "patterns": [
+        { "match": "'(?:\\\\.|[^'\"\\\\])*'", "name": "string.quoted.single.npscript" },
+        { "match": "\\\\\".*?\\\\\"", "name": "string.quoted.double.npscript" },
+        { "match": "\\\\.", "name": "constant.character.escape.npscript" },
+        { "match": "\\b(?:self|target|source|event|stacks)\\b", "name": "variable.language.npscript" },
+        { "match": "[\\p{L}_][\\p{L}\\p{N}_]*(?=\\s*\\()", "name": "support.function.npscript" },
+        { "include": "#literals" },
+        { "match": "[\\p{L}_][\\p{L}\\p{N}_]*", "name": "variable.other.npscript" },
+        { "match": "=>|==|!=|<=|>=|&&|\\|\\||[+*-]=|[-+*/%<>=!?:]", "name": "keyword.operator.npscript" }
+      ]
+    },
+    "literals": {
+      "patterns": [
+        { "match": "\\b(?:true|false|null)\\b", "name": "constant.language.npscript" },
+        { "match": "\\b[0-9]+(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?\\b", "name": "constant.numeric.npscript" }
+      ]
+    }
+  }
+}

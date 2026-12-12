@@ -1,0 +1,28 @@
+{
+  "name": "npscript-syntax",
+  "displayName": "NPScript Syntax",
+  "description": "Syntax highlighting for NPScript rules, formulas and actions.",
+  "publisher": "npscript-local",
+  "version": "0.1.0",
+  "private": true,
+  "files": ["language-configuration.json", "syntaxes/npscript.tmLanguage.json"],
+  "engines": { "vscode": "^1.80.0" },
+  "categories": ["Programming Languages"],
+  "contributes": {
+    "languages": [
+      {
+        "id": "npscript",
+        "aliases": ["NPScript", "npscript"],
+        "extensions": [".npscript"],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "npscript",
+        "scopeName": "source.npscript",
+        "path": "./syntaxes/npscript.tmLanguage.json"
+      }
+    ]
+  }
+}
