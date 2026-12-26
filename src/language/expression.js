@@ -1,5 +1,6 @@
 import { fail, identifier } from './errors.js'
 import { parseExpression } from './parser.js'
+import { depthLimit, limits } from './limits.js'
 import {
   accepts,
   bare,
@@ -7,6 +8,7 @@ import {
   element,
   expectType,
   literalType,
+  measure,
   reference,
   schema,
   sameValue,
@@ -77,15 +79,18 @@ function member(parent, key, state, path, source = key) {
 
 export function bindPath(ref, env, state, path) {
   if (typeof ref !== 'string') fail('NAME', path, 'ожидался путь через точку')
+  if (ref.length > limits.formula) fail('LIMIT', path, 'слишком длинный путь')
   const [name, ...parts] = ref.split('.')
+  depthLimit(parts.length, path)
   identifier(name, path)
   if (state.model.enums.has(name)) {
-    if (parts.length !== 1 || !state.model.enums.get(name).includes(parts[0]))
+    if (parts.length !== 1 || !state.model.enumSets.get(name).has(parts[0]))
       fail('ENUM', path, 'неизвестное значение ' + ref)
     return literal(parts[0], name)
   }
   if (!env.has(name) && !state.open) fail('NAME', path, 'неизвестное имя "' + name + '"')
   let read = computed(env.get(name) ?? 'Any', (ctx) => {
+    ctx.spend(path, parts.length + 1)
     if (!own(ctx.vars, name)) fail('NAME', path, 'не задано значение "' + name + '"')
     return ctx.vars[name]
   })
@@ -143,7 +148,11 @@ function selector(op, args, env, state, path) {
   return computed(result, (ctx) => {
     const rows = list.run(ctx)
     if (!Array.isArray(rows)) fail('TYPE', path, 'ожидалась коллекция')
-    const project = (x) => (body ? body.run({ ...ctx, vars: { ...ctx.vars, [key]: x } }) : x)
+    const itemCost = body ? 1 + Object.keys(ctx.vars).length : 1
+    const project = (x) => {
+      ctx.spend(path, itemCost)
+      return body ? body.run({ ...ctx, vars: { ...ctx.vars, [key]: x } }) : x
+    }
     const check = (x) => asBool(project(x), path)
     const number = (x) => asNumber(project(x), path)
     switch (op) {
@@ -184,6 +193,13 @@ function selector(op, args, env, state, path) {
 }
 
 export function expression(node, env, state, path) {
+  const result = buildExpression(node, env, state, path)
+  // Считаем реально посещённые узлы. Свёрнутые константы и пропущенные ветви бесплатны.
+  if (result.constant) return result
+  return computed(result.type, (ctx) => ctx.spend.run(path, result.run, ctx))
+}
+
+function buildExpression(node, env, state, path) {
   const { model } = state
   const primitive = literalType(node)
   if (primitive) {
@@ -194,7 +210,10 @@ export function expression(node, env, state, path) {
     const items = node.map((item, i) => expression(item, env, state, path + '[' + i + ']'))
     const type =
       items.map((i) => i.type).reduce((a, b) => (a ? sameType(a, b, model, path) : b), null) ?? 'Any'
-    return computed('List<' + type + '>', (ctx) => items.map((i) => i.run(ctx)))
+    return computed('List<' + type + '>', (ctx) => {
+      ctx.spend(path, items.length)
+      return items.map((i) => i.run(ctx))
+    })
   }
   if (!node || typeof node !== 'object' || Object.keys(node).length !== 1) {
     fail('AST', path, 'у узла дерева должен быть один ключ')
@@ -205,6 +224,7 @@ export function expression(node, env, state, path) {
   const at = path + '.' + op
   if (selectors.includes(op)) return selector(op, args, env, state, at)
   if (!Array.isArray(args)) fail('AST', at, 'ожидался массив аргументов')
+  if (args.length > limits.tokens) fail('LIMIT', at, 'слишком много аргументов')
   const present = new Set(state.present)
   const nodes = args.map((arg, i) => {
     const here = at + '[' + i + ']'
@@ -234,6 +254,7 @@ export function expression(node, env, state, path) {
       }
     }
     return computed(result, (ctx) => {
+      ctx.spend(at, nodes.length)
       const values = nodes.map((n) => asNumber(n.run(ctx), at))
       if (divide && values[1] === 0) {
         ctx.warn?.(at, 'деление на ноль, результат 0')
@@ -246,14 +267,25 @@ export function expression(node, env, state, path) {
   if (op === '==' || op === '!=') {
     arity(args, 2, 2, at)
     sameType(a.type, b.type, model, at)
-    return computed('Boolean', (ctx) => sameValue(a.run(ctx), b.run(ctx)) === (op === '=='))
+    return computed('Boolean', (ctx) => {
+      const left = a.run(ctx)
+      const right = b.run(ctx)
+      if (left !== right) {
+        measure(left, ctx.spend, at)
+        measure(right, ctx.spend, at)
+      }
+      return sameValue(left, right) === (op === '==')
+    })
   }
   if (op === 'and' || op === 'or' || op === 'not') {
     arity(nodes, op === 'not' ? 1 : 2, op === 'not' ? 1 : Infinity, at)
     nodes.forEach((_, i) => check(i, 'Boolean'))
     if (op === 'not') return computed('Boolean', (ctx) => !asBool(a.run(ctx), at))
     return computed('Boolean', (ctx) => {
-      for (const n of nodes) if (asBool(n.run(ctx), at) === (op === 'or')) return op === 'or'
+      for (const n of nodes) {
+        ctx.spend(at)
+        if (asBool(n.run(ctx), at) === (op === 'or')) return op === 'or'
+      }
       return op === 'and'
     })
   }
@@ -298,7 +330,15 @@ export function expression(node, env, state, path) {
         key = b.run(ctx)
       if (obj == null || typeof obj !== 'object' || obj[reference]) fail('TYPE', at, 'нужна коллекция')
       const array = Array.isArray(obj)
-      if (op === 'has') return array ? obj.some((v) => sameValue(v, key)) : own(obj, key)
+      if (op === 'has' && array) {
+        return obj.some((v) => {
+          measure(v, ctx.spend, at)
+          measure(key, ctx.spend, at)
+          return sameValue(v, key)
+        })
+      }
+      if (!array && typeof key !== 'string') fail('TYPE', at, 'ключ словаря должен быть строкой')
+      if (op === 'has') return own(obj, key)
       if (array && !Number.isInteger(key)) fail('TYPE', at, 'индекс должен быть целым')
       if (own(obj, key)) return obj[key]
       if (c) return c.run(ctx)
@@ -312,6 +352,7 @@ export function expression(node, env, state, path) {
     ;[...fn.params.values()].forEach((type, i) => check(i, type))
     state.calls.add(op)
     return computed(fn.returns, (ctx) => {
+      ctx.spend(at, keys.length)
       const vars = Object.fromEntries(keys.map((name, i) => [name, nodes[i].run(ctx)]))
       return ctx.call(op, vars)
     })

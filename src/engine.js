@@ -1,7 +1,9 @@
-import { fail, identifier, NPScriptError } from './language/errors.js'
+import { fail, fields, identifier, NPScriptError } from './language/errors.js'
+import { validateInput, budget } from './language/limits.js'
 import { encode } from './language/types.js'
 import { describeLambda } from './language/index.js'
 import { compileProgram } from './compiler/program.js'
+import { describeProgram } from './compiler/describe.js'
 import { World } from './runtime/world.js'
 import {
   applyStatus,
@@ -13,15 +15,52 @@ import {
   enqueue,
 } from './runtime/events.js'
 
+export function describeProject(project) {
+  return describeProgram(compileProgram(structuredClone(validateInput(project))))
+}
+
 export class Engine {
   #world
+  static #fromProgram = Symbol('fromProgram')
 
-  constructor(project, { state, seed, maxSteps } = {}) {
-    const source = structuredClone(project)
-    this.#world = new World(compileProgram(source), state?.entities ?? source.entities ?? {}, {
+  constructor(project, options = {}) {
+    const { state, seed, maxSteps, maxEvaluations } = options
+    // Только fork может передать проверенную программу. Обычный вход остаётся строгим JSON.
+    const reuse = project === Engine.#fromProgram
+    const source = reuse ? null : structuredClone(validateInput(project))
+    if (state !== undefined) {
+      validateInput(state, 'state')
+      if (!state?.entities || !Number.isSafeInteger(state.seed) || state.seed < 0 || state.seed > 0xffffffff)
+        fail('STATE', 'state', 'нужен снимок с entities и seed')
+    }
+    const program = reuse ? options.program : compileProgram(source)
+    this.#world = new World(program, state?.entities ?? source?.entities ?? {}, {
       seed: seed ?? state?.seed,
+      restoring: state !== undefined,
+      entityOrder: state?.entityOrder,
       maxSteps,
+      maxEvaluations,
     })
+  }
+
+  fork() {
+    const world = this.#world
+    return new Engine(Engine.#fromProgram, {
+      program: world.program,
+      state: world.save(),
+      maxSteps: world.maxSteps,
+      maxEvaluations: world.maxEvaluations,
+    })
+  }
+
+  schema() {
+    return describeProgram(this.#world.program)
+  }
+
+  source(path) {
+    const unit = this.#world.program.units.get(path)
+    if (!unit) fail('PATH', path, 'нет такой функции')
+    return structuredClone(unit.source)
   }
 
   get build() {
@@ -38,8 +77,14 @@ export class Engine {
   // после проверки типов, всех экземпляров и связей.
   reload(project) {
     const old = this.#world
-    const program = compileProgram(structuredClone(project), old.program)
-    this.#world = new World(program, old.save().entities, { seed: old.seed, maxSteps: old.maxSteps })
+    const program = compileProgram(structuredClone(validateInput(project)), old.program)
+    const { entities, entityOrder } = old.save()
+    this.#world = new World(program, entities, {
+      entityOrder,
+      seed: old.seed,
+      maxSteps: old.maxSteps,
+      maxEvaluations: old.maxEvaluations,
+    })
     return this.build
   }
 
@@ -73,14 +118,19 @@ export class Engine {
     return this.update([{ id, field: name, value }])
   }
   update(changes) {
+    validateInput(changes, 'changes')
+    if (!Array.isArray(changes)) fail('SHAPE', 'changes', 'нужен список изменений')
     const w = this.#world
     return w.atomic(() => {
-      for (const { id, field, value } of changes) w.write(w.field(id, field), value)
+      for (const [i, change] of changes.entries()) {
+        fields(change, ['id', 'field', 'value'], 'changes[' + i + ']')
+        w.write(w.field(change.id, change.field), change.value)
+      }
     })
   }
   insert(entities) {
     const w = this.#world
-    return w.atomic(() => w.insert(entities))
+    return w.atomic(() => w.insert(validateInput(entities, 'entities')))
   }
   remove(id, { replaceWith } = {}) {
     const w = this.#world
@@ -88,7 +138,8 @@ export class Engine {
   }
 
   actions(id) {
-    return [...resolveActions(this.#world.row(id))].map(([name, { action, via }]) => ({
+    const w = this.#world
+    return [...resolveActions(w.row(id), budget(w.maxEvaluations))].map(([name, { action, via }]) => ({
       name,
       params: Object.fromEntries(action.params),
       via,
@@ -97,6 +148,8 @@ export class Engine {
   check(id, name, args = {}) {
     const w = this.#world
     try {
+      w.spend = budget(w.maxEvaluations)
+      validateInput(args, 'args')
       const { costs } = prepareAction(w, w.row(id), name, args)
       return {
         ok: true,
@@ -109,7 +162,7 @@ export class Engine {
   }
   run(id, name, args = {}) {
     const w = this.#world
-    return w.atomic(() => runAction(w, w.row(id), name, args))
+    return w.atomic(() => runAction(w, w.row(id), name, validateInput(args, 'args')))
   }
   apply(id, name, stacks = 1) {
     const w = this.#world
@@ -122,7 +175,8 @@ export class Engine {
   emit(id, name, value = null) {
     identifier(name, 'event')
     const w = this.#world
-    return w.atomic(() => enqueue(w, w.row(id), { name, value: structuredClone(value) }))
+    const data = structuredClone(validateInput(value, 'event.value'))
+    return w.atomic(() => enqueue(w, w.row(id), { name, value: data }))
   }
   tick(id) {
     const w = this.#world

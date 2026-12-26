@@ -1,5 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { NPScriptError, parseDice } from '../src/index.js'
 import {
   compileExpression,
   compilePredicate,
@@ -70,6 +71,35 @@ test('Вычисление констант сохраняет порядок а
   assert.equal(compileExpression('2 % 0')({}, { warn: (...w) => warnings.push(w) }), 0)
   assert.equal(warnings.length, 1)
   assert.equal(compileExpression('abs(-1) + ceil(0.1) + floor(1.9) + trunc(-1.9)')(), 2)
+})
+
+test('Для ручного броска ведущий получает те же параметры, что и roll в действии', () => {
+  for (const [notation, count, sides, bonus] of [
+    ['d20', 1, 20, 0],
+    ['2d6+1', 2, 6, 1],
+    ['3D8-2', 3, 8, -2],
+    ['100d1', 100, 1, 0],
+  ]) {
+    const parsed = parseDice(notation)
+    assert.deepEqual(parsed, { count, sides, bonus })
+    const effect = compileEffects([`log(roll('${notation}'))`])
+    const roll = (spec) => {
+      assert.deepEqual(spec, parsed)
+      return spec.count + spec.bonus
+    }
+    assert.deepEqual(effect({}, { roll }).next().value.parts, [count + bonus])
+  }
+})
+
+test('Ошибочная запись броска даёт диагностику DICE с указанием входного параметра', () => {
+  const unsafe = Number.MAX_SAFE_INTEGER + 1
+  const invalid = [null, 6, '', '0d6', '101d6', 'd0', '2d6+', '1d6+1d4', `d${unsafe}`, `d6-${unsafe}`]
+  for (const notation of invalid) {
+    assert.throws(
+      () => parseDice(notation),
+      (error) => error instanceof NPScriptError && error.code === 'DICE' && error.path === 'notation',
+    )
+  }
 })
 
 test('Один бросок в let и последовательное чтение уже изменённого значения', () => {

@@ -1,4 +1,4 @@
-import { fail, identifier, fields, object } from '../language/errors.js'
+import { display, fail, identifier, fields } from '../language/errors.js'
 import { bare, collection } from '../language/types.js'
 import { writable } from '../language/effects.js'
 import { compilation } from '../language/expression.js'
@@ -20,7 +20,7 @@ function priorities(raw) {
   }
   return (key = 0, path) => {
     const n = typeof key === 'string' ? values.get(key) : key
-    if (!Number.isFinite(n)) fail('PRIORITY', path, 'неизвестный приоритет ' + key)
+    if (!Number.isFinite(n)) fail('PRIORITY', path, 'неизвестный приоритет ' + display(key))
     return n
   }
 }
@@ -38,8 +38,9 @@ function compileFields(type, units) {
         'expression',
         value,
         env,
-        path + '.' + name,
+        def.paths[name],
         name === 'calc' ? def.type : 'Number',
+        path + '.' + name,
       )
       def[name] = fn
       for (const ref of fn.reads) {
@@ -52,7 +53,7 @@ function compileFields(type, units) {
   visitGraph(
     local.keys(),
     (name) => local.get(name),
-    (name) => type.path + '.fields.' + name,
+    (name) => type.fields.get(name).path,
   )
 }
 
@@ -73,20 +74,25 @@ function compileAction(input, env, path, units) {
   return { params, when, costs, effect, path }
 }
 
-function actions(raw, env, path, units) {
+function actions(raw, env, path, units, origins) {
   return new Map(
     [...raw].map(([key, value]) => {
       key.split('.').forEach((part) => identifier(part, path))
-      return [key, compileAction(value, env, path + '.' + key, units)]
+      const effective = path + '.' + key
+      const at = origins?.get(key) ?? effective
+      const scoped = origins ? units.scope(at, effective) : units
+      return [key, compileAction(value, env, at, scoped)]
     }),
   )
 }
 
-function triggers(raw, env, path, units, priority, fallback) {
+function triggers(raw, env, path, units, priority, fallback, origins) {
   const result = []
   const vars = new Map(env).set('event', '$event')
   for (const [key, value] of raw) {
-    const at = path + '.' + key
+    const effective = path + '.' + key
+    const at = origins?.get(key) ?? effective
+    const scoped = origins ? units.scope(at, effective) : units
     identifier(key, at)
     fields(value, ['event', 'field', 'when', 'priority', 'do'], at)
     const event = identifier(value.event, at + '.event')
@@ -95,8 +101,8 @@ function triggers(raw, env, path, units, priority, fallback) {
       if (event !== 'change' || !type.fields.has(value.field))
         fail('FIELD', at + '.field', 'ожидалось поле self для события change')
     }
-    const when = value.when === undefined ? null : units.build('predicate', value.when, vars, at + '.when')
-    const effect = units.build('effect', value.do, vars, at + '.do')
+    const when = value.when === undefined ? null : scoped.build('predicate', value.when, vars, at + '.when')
+    const effect = scoped.build('effect', value.do, vars, at + '.do')
     result.push({
       key,
       event,
@@ -111,7 +117,8 @@ function triggers(raw, env, path, units, priority, fallback) {
 }
 
 function status(name, raw, type, units, priority) {
-  const path = type.path + '.statuses.' + name
+  const path = type.origins.statuses.get(name)
+  units = units.scope(path, type.path + '.statuses.' + name)
   fields(
     raw,
     [
@@ -172,7 +179,7 @@ function status(name, raw, type, units, priority) {
     priority,
     order,
   )
-  return { name, priority: order, modifiers, maxStacks, duration, reapply, handlers, grants, listeners }
+  return { name, path, priority: order, modifiers, maxStacks, duration, reapply, handlers, grants, listeners }
 }
 
 export function compileProgram(project, previous) {
@@ -199,8 +206,10 @@ export function compileProgram(project, previous) {
   for (const type of model.types.values()) {
     const env = new Map([['self', type.name]])
     type.turnPriority = priority(type.turnPriority, type.path + '.turnPriority')
-    type.actions = actions(type.actions, env, type.path + '.actions', units)
-    type.listeners = triggers(type.triggers, env, type.path + '.triggers', units, priority, 0)
+    type.actions = actions(type.actions, env, type.path + '.actions', units, type.origins.actions)
+    type.listeners = triggers(
+      type.triggers, env, type.path + '.triggers', units, priority, 0, type.origins.triggers,
+    )
     type.statuses = new Map(
       [...type.statuses].map(([name, value]) => [name, status(name, value, type, units, priority)]),
     )
@@ -213,7 +222,7 @@ export function compileProgram(project, previous) {
         ['self', bare(field.type)],
         ['source', type.name],
       ])
-      type.grants = actions(type.grants, vars, type.path + '.grants', units)
+      type.grants = actions(type.grants, vars, type.path + '.grants', units, type.origins.grants)
     }
   }
   return { model, units: units.index, report: units.report, priority }

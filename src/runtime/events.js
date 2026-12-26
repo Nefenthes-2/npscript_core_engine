@@ -1,6 +1,7 @@
 import { fail, fields } from '../language/errors.js'
+import { depthLimit } from '../language/limits.js'
 import { asNumber } from '../language/operators.js'
-import { encode, reference, sameValue } from '../language/types.js'
+import { encode, measure, reference, sameValue } from '../language/types.js'
 import { ordered } from '../compiler/program.js'
 
 export function enqueue(world, row, event) {
@@ -17,6 +18,7 @@ function visit(world, branch, id, path, field, callback) {
     world.tx.suppressed.push({ id, path, field, trace: [...branch, key] })
     return
   }
+  depthLimit(branch.length + 1, path)
   world.step(path)
   const parent = world.tx.branch
   world.tx.branch = [...branch, key]
@@ -33,11 +35,13 @@ function active(row) {
 
 export function dispatch(world, { row, data, branch }) {
   if (!world.index.has(row.id)) return
+  world.spend('events.' + data.name, row.statuses.size)
   world.tx.events.push({ id: row.id, ...data })
   const listeners = row.type.listeners.map((def) => ({ def, priority: def.priority }))
   for (const status of active(row)) {
     for (const def of status.def.listeners) listeners.push({ def, priority: def.priority, status })
   }
+  world.spend('events.' + data.name, listeners.length)
   for (const { def, status } of listeners.sort(ordered)) {
     if (def.event !== data.name || (def.field !== undefined && def.field !== data.field)) continue
     const current = status && row.statuses.get(status.def.name)
@@ -57,6 +61,8 @@ function hook(world, row, status, name) {
 }
 
 function updateStatus(world, row, def, status) {
+  world.tx.modified.add(row)
+  world.spend(def.name, 1 + row.statuses.size)
   const previous = row.statuses
   world.tx.undo.push(() => {
     row.statuses = previous
@@ -71,6 +77,7 @@ function updateStatus(world, row, def, status) {
 }
 
 export function applyStatus(world, row, name, amount = 1) {
+  if (typeof name !== 'string') fail('STATUS', row.id + '.statuses', 'нужно имя статуса')
   const def = row.type.statuses.get(name)
   const at = row.id + '.statuses.' + name
   if (!def) fail('STATUS', at, 'неизвестный статус')
@@ -85,6 +92,7 @@ export function applyStatus(world, row, name, amount = 1) {
 }
 
 export function removeStatus(world, row, name) {
+  if (typeof name !== 'string') fail('STATUS', row.id + '.statuses', 'нужно имя статуса')
   if (!row.type.statuses.has(name)) fail('STATUS', row.id + '.statuses.' + name, 'неизвестный статус')
   const old = row.statuses.get(name)
   if (!old) return
@@ -93,6 +101,7 @@ export function removeStatus(world, row, name) {
 }
 
 export function tick(world, rows) {
+  for (const row of rows) world.spend('tick', 1 + row.statuses.size)
   const queue = rows.flatMap((row) =>
     active(row).map((status) => ({ row, status, priority: status.def.priority })),
   )
@@ -118,9 +127,15 @@ function writeCommand(world, cmd) {
   if (op === 'add' || op === 'sub') {
     next = field.input + (op === 'add' ? 1 : -1) * asNumber(value, path)
   } else if (op === 'give') {
+    if (!Array.isArray(field.input)) fail('TYPE', path, 'нельзя пополнить пустую ссылку на коллекцию')
     next = [...field.input, value]
   } else if (op === 'take') {
-    const index = field.input.findIndex((item) => sameValue(item, value))
+    if (!Array.isArray(field.input)) fail('TYPE', path, 'нельзя взять из пустой ссылки на коллекцию')
+    const index = field.input.findIndex((item) => {
+      measure(item, world.spend, path)
+      measure(value, world.spend, path)
+      return sameValue(item, value)
+    })
     if (index < 0) fail('MISSING_ITEM', path, 'в коллекции нет этого значения')
     next = field.input.toSpliced(index, 1)
   }
@@ -132,11 +147,13 @@ export function execute(world, fn, ctx) {
   for (const cmd of fn(ctx)) {
     world.step(cmd.path)
     if (cmd.op === 'log') {
+      measure(cmd.parts, world.spend, cmd.path)
       world.tx.log.push(cmd.parts.map(format).join(' '))
       continue
     }
     const { owner, name, value } = cmd
     if (!owner?.[reference]) fail('MISSING_REF', cmd.path, 'команда требует существующую сущность')
+    if (cmd.op === 'emit') measure(value, world.spend, cmd.path)
     if (cmd.op === 'apply') applyStatus(world, owner, name, value ?? 1)
     else if (cmd.op === 'remove') removeStatus(world, owner, name)
     else if (cmd.op === 'emit') enqueue(world, owner, { name, value: encode(value) })
@@ -146,9 +163,11 @@ export function execute(world, fn, ctx) {
 
 // Полная метка действия однозначна. Статические варианты и grants не копируют
 // состояние друг друга, доступность выводится из текущего набора источников.
-export function resolveActions(row) {
+export function resolveActions(row, spend) {
   const available = new Map()
+  spend(row.id + '.actions', row.incoming.size + row.statuses.size)
   const add = (actions, vars, via) => {
+    spend(row.id + '.actions', actions.size)
     for (const [name, action] of actions) {
       if (!available.has(name)) available.set(name, { action, vars, via })
     }
@@ -162,7 +181,8 @@ export function resolveActions(row) {
 }
 
 export function prepareAction(world, row, name, args) {
-  const offer = resolveActions(row).get(name)
+  if (typeof name !== 'string') fail('ACTION', row.id + '.actions', 'нужно имя действия')
+  const offer = resolveActions(row, world.spend).get(name)
   if (!offer) fail('ACTION', row.id + '.actions.' + name, 'действие недоступно')
   const { action, vars } = offer
   fields(args, [...action.params.keys()], action.path + '.params')
@@ -172,6 +192,8 @@ export function prepareAction(world, row, name, args) {
     vars[key] = world.decode(args[key], type, path)
   }
   const ctx = world.context(vars)
+  // Предпросмотр не должен накапливать предупреждения в живом мире.
+  if (!world.tx) ctx.warn = undefined
   if (action.when && !action.when(ctx)) fail('WHEN', action.when.path, 'условие действия не выполнено')
   const costs = new Map()
   for (const spec of action.costs) {

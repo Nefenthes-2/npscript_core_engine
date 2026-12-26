@@ -1,7 +1,7 @@
-import { readFileSync, writeFileSync, mkdirSync } from 'node:fs'
+import { readFileSync, writeFileSync, mkdirSync, statSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { parseArgs } from 'node:util'
-import { compileProject, diagnostic, NPScriptError } from '../src/index.js'
+import { compileProject, diagnostic, limits, NPScriptError } from '../src/index.js'
 
 const help = 'node bin/check.js FILE.npscript|FILE.json [--details] [--out out/error.json]'
 
@@ -18,10 +18,12 @@ function check() {
   if (positionals.length !== 1) throw new Error(help)
   const [file] = positionals
   try {
+    if (statSync(file).size > limits.fileBytes)
+      throw new NPScriptError('LIMIT', file, 'размер файла превышает 16 МиБ')
     const source = JSON.parse(readFileSync(file, 'utf8').replace(/^\uFEFF/, ''))
     const engine = compileProject(source)
     console.log(
-      'NPScript OK • ' + engine.ids.length + ' сущн. • ' + engine.build.compiled.length + ' функций',
+      'NP Script OK • ' + engine.ids.length + ' сущн. • ' + engine.build.compiled.length + ' функций',
     )
     for (const { path, message } of engine.warnings) console.warn(path + ' — ' + message)
   } catch (issue) {

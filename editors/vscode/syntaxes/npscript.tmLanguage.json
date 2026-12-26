@@ -1,5 +1,5 @@
 {
-  "name": "NPScript",
+  "name": "NP Script",
   "scopeName": "source.npscript",
   "patterns": [
     { "include": "#rules" },

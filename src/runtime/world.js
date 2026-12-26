@@ -1,9 +1,11 @@
-import { fail, fields, object } from '../language/errors.js'
-import { collection, decode, encode, optional, reference } from '../language/types.js'
+import { display, fail, fields, object } from '../language/errors.js'
+import { budget, limits } from '../language/limits.js'
+import { collection, decode, encode, measure, optional, reference } from '../language/types.js'
 import { asNumber } from '../language/operators.js'
 import { ordered } from '../compiler/program.js'
-import { cell, Graph, linkInputs } from './graph.js'
+import { cell, Graph, linkInputs, orderedCells } from './graph.js'
 import { dispatch, enqueue } from './events.js'
+import { saveWorld, SnapshotSize } from './snapshot.js'
 
 function assignLinks(field, input) {
   const edges = (v) => (v == null ? [] : Array.isArray(v) ? v : [v])
@@ -21,7 +23,10 @@ function checkedStacks(value, def, path) {
 const clamp = (value, min, max) => Math.min(max, Math.max(min, value))
 
 export class World {
-  constructor(program, entities, { seed = 1, maxSteps = 10000 } = {}) {
+  constructor(program, entities, options = {}) {
+    const { seed = 1, maxSteps = limits.steps, maxEvaluations = limits.evaluations, entityOrder } = options
+    this.maxEvaluations = maxEvaluations
+    this.spend = budget(maxEvaluations)
     this.program = program
     this.model = program.model
     this.index = new Map()
@@ -34,35 +39,51 @@ export class World {
     this.maxSteps = maxSteps
     this.tx = null
     this.warnings = []
-    this.insert(entities)
+    this.snapshotSize = new SnapshotSize()
+    this.insert(entities, entityOrder)
+    this.snapshotSize.commit(this, this.rows, options.restoring ? entities : null)
   }
 
   row(id, path = 'entities') {
+    if (typeof id !== 'string') fail('MISSING_REF', path, 'ожидался строковый id', [path, display(id)])
     const row = this.rows[this.index.get(id)]
-    if (!row) fail('MISSING_REF', path, 'нет сущности с id "' + id + '"', [path, String(id)])
+    if (!row) fail('MISSING_REF', path, 'нет сущности с id "' + display(id) + '"', [path, id])
     return row
   }
 
   field(id, name) {
     const row = this.row(id)
+    if (typeof name !== 'string') fail('FIELD', 'entities.' + id, 'нужно имя поля')
     const spec = row.type.fields.get(name)
     if (!spec) fail('FIELD', 'entities.' + id + '.' + name, 'у ' + row.type.name + ' нет этого поля')
     return row.slots[spec.slot]
   }
 
   decode(value, type, path) {
-    return decode(value, type, this.model, path, (id, at) => this.row(id, at))
+    measure(value, this.spend, path)
+    return decode(value, type, this.model, path, (id, at) => this.row(id, at), this.spend)
   }
 
-  insert(entities) {
+  insert(entities, entityOrder) {
     const batch = []
+    let cells = this.rows.reduce((n, row) => n + (row?.slots.length ?? 0), 0)
+    const ids = Object.keys(object(entities, 'entities'))
+    if (entityOrder !== undefined && (
+      !Array.isArray(entityOrder) || entityOrder.length !== ids.length ||
+      new Set(entityOrder).size !== ids.length ||
+      entityOrder.some((id) => typeof id !== 'string' || !Object.hasOwn(entities, id))
+    )) fail('STATE', 'state.entityOrder', 'порядок должен перечислять каждый id один раз')
     // Сначала ID всего пакета: обратные ссылки и порядок в файле не ограничивают автора.
-    for (const [id, input] of Object.entries(object(entities, 'entities'))) {
+    for (const id of entityOrder ?? ids) {
+      const input = entities[id]
       const path = 'entities.' + id
       fields(input, ['type', 'fields', 'relations', 'statuses', 'constants'], path)
       if (!id || this.index.has(id)) fail('ID', path, 'нужен уникальный непустой id')
       const type = this.model.types.get(input.type)
-      if (!type || type.abstract) fail('TYPE', path + '.type', 'нужен конкретный тип, получен ' + input.type)
+      if (!type || type.abstract)
+        fail('TYPE', path + '.type', 'нужен конкретный тип, получен ' + display(input.type))
+      cells += type.slots.length
+      if (cells > limits.cells || this.index.size >= limits.cells) fail('LIMIT', path, 'слишком большой мир')
       const row = {
         [reference]: true,
         id,
@@ -74,6 +95,7 @@ export class World {
       row.slots = type.slots.map((def) => cell(row, def))
       this.index.set(id, row.index)
       this.rows.push(row)
+      this.tx?.modified.add(row)
       this.tx?.undo.push(() => {
         this.index.delete(id)
         this.rows.pop()
@@ -147,6 +169,7 @@ export class World {
   context(vars) {
     const ctx = {
       vars,
+      spend: this.spend,
       read: (owner, slot) => this.graph.read(owner.slots[slot]),
       warn: (path, message) => (this.tx?.warnings ?? this.warnings).push({ path, message }),
       roll: (spec) => this.roll(spec),
@@ -161,6 +184,7 @@ export class World {
 
   calculate(f) {
     const { row, def } = f
+    this.spend(f.label)
     if (def.relation) return f.input
     const ctx = this.context({ self: row })
     const min = def.min ? asNumber(def.min(ctx), def.min.path) : -Infinity
@@ -173,6 +197,7 @@ export class World {
     if (def.type !== 'Number') return value
     const modifiers = []
     for (const { def: status, stacks } of row.statuses.values()) {
+      this.spend(f.label, 1 + status.modifiers.length)
       for (const mod of status.modifiers) {
         if (mod.slot === def.slot) modifiers.push({ ...mod, stacks })
       }
@@ -189,6 +214,7 @@ export class World {
     const tx = this.tx
     if (!tx || tx.saved.has(field)) return
     tx.saved.add(field)
+    if (!field.def.calc) tx.modified.add(field.row)
     const { input, inputs, value, ready, min, max } = field
     tx.undo.push(() => {
       if (field.def.relation) assignLinks(field, input)
@@ -200,6 +226,8 @@ export class World {
 
   change(f, old, value) {
     if (!this.tx) return
+    measure(old, this.spend, f.label)
+    measure(value, this.spend, f.label)
     const before = encode(old),
       after = encode(value)
     this.tx.changes.push({ id: f.row.id, field: f.def.name, before, after })
@@ -220,7 +248,7 @@ export class World {
     const row = this.row(id)
     const replacement = replaceWith === undefined ? null : this.row(replaceWith)
     if (replacement === row) fail('MISSING_REF', id, 'замена совпадает с удаляемой сущностью')
-    for (const f of [...row.incoming]) {
+    for (const f of orderedCells(row.incoming)) {
       if (f.row === row) continue
       if (Array.isArray(f.input)) {
         const list = replacement
@@ -247,6 +275,7 @@ export class World {
     }
     this.index.delete(id)
     this.rows[row.index] = null
+    this.tx.modified.add(row)
     this.tx.undo.push(() => {
       this.index.set(id, row.index)
       this.rows[row.index] = row
@@ -255,27 +284,11 @@ export class World {
   }
 
   save() {
-    const entries = []
-    for (const row of this.rows) {
-      if (!row) continue
-      const data = { type: row.type.name }
-      for (const f of row.slots) {
-        const { name, relation, constant, calc } = f.def
-        if (calc && !constant) continue
-        const section = constant ? 'constants' : relation ? 'relations' : 'fields'
-        data[section] ??= {}
-        data[section][name] = encode(constant ? f.value : f.input)
-      }
-      if (row.statuses.size)
-        data.statuses = Object.fromEntries(
-          [...row.statuses].map(([key, { stacks, remaining }]) => [key, { stacks, remaining }]),
-        )
-      entries.push([row.id, data])
-    }
-    return { entities: Object.fromEntries(entries), seed: this.seed }
+    return saveWorld(this)
   }
 
   roll({ count, sides, bonus }) {
+    this.spend('roll', count)
     const dice = []
     for (let i = 0; i < count; i++) {
       this.seed = (this.seed + 0x6d2b79f5) >>> 0
@@ -294,10 +307,12 @@ export class World {
   }
 
   atomic(operation) {
+    this.spend = budget(this.maxEvaluations)
     const seed = this.seed
     const tx = {
       undo: [],
       saved: new Set(),
+      modified: new Set(),
       queue: [],
       branch: [],
       steps: 0,
@@ -314,6 +329,7 @@ export class World {
       operation()
       this.graph.settle()
       for (let i = 0; i < tx.queue.length; i++) dispatch(this, tx.queue[i])
+      this.snapshotSize.commit(this, tx.modified)
       const { changes, recomputed, warnings, rolls, log, events, suppressed } = tx
       return { changes, recomputed, warnings, rolls, log, events, suppressed }
     } catch (error) {

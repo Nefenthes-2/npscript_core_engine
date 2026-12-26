@@ -1,6 +1,7 @@
 import { fail, fields, identifier, object } from './errors.js'
 import { bare, element, expectType } from './types.js'
-import { parseStatement } from './parser.js'
+import { parseEffectTree } from './authoring.js'
+import { limits } from './limits.js'
 import { arity, asBool } from './operators.js'
 import { bindPath, compileValue, expression } from './expression.js'
 
@@ -8,6 +9,7 @@ export const commands = Object.freeze(['set', 'add', 'sub', 'give', 'take', 'app
 
 export function writable(ref, env, state, path) {
   if (typeof ref !== 'string' || !ref.includes('.')) fail('ASSIGN', path, 'ожидался путь вида self.value')
+  if (ref.length > limits.formula) fail('LIMIT', path, 'слишком длинный путь')
   const parts = ref.split('.'),
     name = identifier(parts.pop(), path)
   const owner = bindPath(parts.join('.'), env, state, path)
@@ -60,22 +62,22 @@ function simple(tree, env, state, path) {
   return (ctx) => ({ op, owner: target.run(ctx), name, value: value ? value.run(ctx) : null, path: at })
 }
 
-function block(list, env, state, path, tree) {
+function block(list, env, state, path) {
   if (!Array.isArray(list)) fail('SHAPE', path, 'do должен быть списком команд')
   const steps = list.map((input, i) => {
     const at = path + '[' + i + ']'
-    const node = typeof input === 'string' && !tree ? parseStatement(input, at) : object(input, at)
+    const node = object(input, at)
     const value = (source, key, local = env, predicate = false) => {
       const inner = { ...state, random: !predicate }
-      const fn = compileValue(source, { env: local, state: inner, tree, path: at + '.' + key, predicate })
+      const fn = compileValue(source, { env: local, state: inner, tree: true, path: at + '.' + key, predicate })
       state.folded = inner.folded
       return fn
     }
     if (Object.hasOwn(node, 'if')) {
       fields(node, ['if', 'then', 'else'], at)
       const condition = value(node.if, 'if', env, true)
-      const yes = block(node.then, env, state, at + '.then', tree)
-      const no = block(node.else ?? [], env, state, at + '.else', tree)
+      const yes = block(node.then, env, state, at + '.then')
+      const no = block(node.else ?? [], env, state, at + '.else')
       return {
         tree: { if: condition.tree, then: yes.tree, else: no.tree },
         run: (ctx) => (asBool(condition(ctx), at) ? yes : no).run(ctx),
@@ -91,12 +93,16 @@ function block(list, env, state, path, tree) {
         inner.set(name, fn.type)
         return [name, fn]
       })
-      const body = block(node.do, inner, state, at + '.do', tree)
+      const body = block(node.do, inner, state, at + '.do')
       return {
         tree: { let: Object.fromEntries(bindings.map(([k, f]) => [k, f.tree])), do: body.tree },
         run(ctx) {
+          ctx.spend(at, Object.keys(ctx.vars).length)
           const local = { ...ctx, vars: { ...ctx.vars } }
-          for (const [k, f] of bindings) local.vars[k] = f(local)
+          for (const [k, f] of bindings) {
+            ctx.spend(f.path)
+            local.vars[k] = f(local)
+          }
           return body.run(local)
         },
       }
@@ -108,13 +114,17 @@ function block(list, env, state, path, tree) {
       const source = value(node.for_each, 'for_each')
       if (source.type !== 'Any' && !/^(List|Set)</.test(source.type)) fail('TYPE', at, 'нужна коллекция')
       const inner = new Map(env).set(name, source.type === 'Any' ? 'Any' : element(source.type))
-      const body = block(node.do, inner, state, at + '.do', tree)
+      const body = block(node.do, inner, state, at + '.do')
       return {
         tree: { for_each: source.tree, as: name, do: body.tree },
         *run(ctx) {
           const items = source(ctx)
           if (!Array.isArray(items)) fail('TYPE', at, 'ожидалась коллекция')
-          for (const item of items) yield* body.run({ ...ctx, vars: { ...ctx.vars, [name]: item } })
+          const itemCost = 1 + Object.keys(ctx.vars).length
+          for (const item of items) {
+            ctx.spend(at, itemCost)
+            yield* body.run({ ...ctx, vars: { ...ctx.vars, [name]: item } })
+          }
         },
       }
     }
@@ -129,12 +139,15 @@ function block(list, env, state, path, tree) {
   return {
     tree: steps.map((s) => s.tree),
     *run(ctx) {
-      for (const step of steps) yield* step.run(ctx)
+      for (const step of steps) {
+        ctx.spend(path)
+        yield* step.run(ctx)
+      }
     },
   }
 }
 
 export function compileBlock(list, { env, state, path, tree = false }) {
-  const plan = block(list, env, state, path, tree)
+  const plan = block(tree ? list : parseEffectTree(list, path), env, state, path)
   return Object.assign(plan.run, { category: 'effect', tree: plan.tree, path })
 }

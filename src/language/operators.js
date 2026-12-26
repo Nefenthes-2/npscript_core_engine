@@ -1,4 +1,5 @@
 import { fail } from './errors.js'
+import { limits } from './limits.js'
 
 export const math = {
   '+': [2, Infinity, (...args) => args.reduce((a, b) => a + b)],
@@ -36,6 +37,7 @@ export const operators = Object.freeze([
 ])
 
 export function arity(args, min, max, path) {
+  if (Array.isArray(args) && args.length > limits.tokens) fail('LIMIT', path, 'слишком много аргументов')
   if (!Array.isArray(args) || args.length < min || args.length > max) {
     const expected = min === max ? min : max === Infinity ? 'от ' + min : min + '–' + max
     fail('ARITY', path, 'ожидалось аргументов ' + expected)

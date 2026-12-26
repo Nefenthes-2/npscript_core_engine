@@ -1,7 +1,7 @@
 {
   "name": "npscript-core-engine",
   "version": "0.1.0",
-  "description": "NPScript — компилятор и реактивное ядро пользовательских правил",
+  "description": "NP Script — компилятор и реактивное ядро пользовательских правил",
   "type": "module",
   "engines": { "node": ">=20" },
   "exports": {

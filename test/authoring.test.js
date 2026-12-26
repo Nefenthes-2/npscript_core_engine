@@ -86,7 +86,7 @@ test('CLI проверяет правила из файла и показыва�
     })
   const valid = run(['examples/links.json'])
   assert.equal(valid.status, 0, valid.stderr)
-  assert.match(valid.stdout, /NPScript OK/)
+  assert.match(valid.stdout, /NP Script OK/)
   const invalid = run(['test/fixtures/missing-owner.json', '--details'])
   assert.equal(invalid.status, 1, invalid.stderr)
   const report = JSON.parse(invalid.stderr)

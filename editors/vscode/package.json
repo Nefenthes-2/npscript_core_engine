@@ -1,7 +1,7 @@
 {
   "name": "npscript-syntax",
-  "displayName": "NPScript Syntax",
-  "description": "Syntax highlighting for NPScript rules, formulas and actions.",
+  "displayName": "NP Script Syntax",
+  "description": "Syntax highlighting for NP Script rules, formulas and actions.",
   "publisher": "npscript-local",
   "version": "0.1.0",
   "private": true,
@@ -12,7 +12,7 @@
     "languages": [
       {
         "id": "npscript",
-        "aliases": ["NPScript", "npscript"],
+        "aliases": ["NP Script", "NPScript", "npscript"],
         "extensions": [".npscript"],
         "configuration": "./language-configuration.json"
       }

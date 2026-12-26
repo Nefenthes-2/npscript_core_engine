@@ -1,4 +1,5 @@
 import { fail, NPScriptError } from '../language/errors.js'
+import { depthLimit } from '../language/limits.js'
 import { sameValue } from '../language/types.js'
 
 // Рёбра чтения хранятся отдельно от связей сущностей. Для x = f(y)
@@ -24,6 +25,13 @@ export function linkInputs(target, next) {
   target.inputs = next
 }
 
+// Set хранит порядок подписки. При перепривязке и откате он меняется, в снимок не входит.
+// Стабильный обход по экземпляру и слоту сохраняет получателей бросков в каскаде.
+export function orderedCells(cells) {
+  if (cells.size < 2) return cells
+  return [...cells].sort((a, b) => a.row.index - b.row.index || a.def.slot - b.def.slot)
+}
+
 export class Graph {
   constructor(world) {
     this.world = world
@@ -39,8 +47,9 @@ export class Graph {
     while (queue.length) {
       const current = queue.pop()
       if (this.pending.has(current)) continue
+      this.world.spend(current.label, 1 + current.users.size)
       this.pending.set(current, false)
-      for (const user of current.users) queue.push(user)
+      for (const user of orderedCells(current.users)) queue.push(user)
     }
     this.pending.set(root, true)
   }
@@ -56,6 +65,7 @@ export class Graph {
       const trace = [...this.stack.slice(this.stack.indexOf(field)), field].map((f) => f.label)
       fail('CYCLE', field.def.calc?.path ?? field.label, 'цикл вычислений', trace)
     }
+    depthLimit(this.stack.length + 1, field.label)
     this.stack.push(field)
     this.active.add(field)
     const outer = this.collecting
@@ -77,7 +87,7 @@ export class Graph {
         if (!field.ready || !sameValue(old, value)) {
           field.value = value
           if (field.ready) world.change(field, old, value)
-          for (const user of field.users) this.pending.set(user, true)
+          for (const user of orderedCells(field.users)) this.pending.set(user, true)
         }
         field.ready = true
         world.tx?.recomputed.push(field.label)

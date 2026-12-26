@@ -14,28 +14,34 @@ import {
 } from '../language/types.js'
 import { operators } from '../language/operators.js'
 import { commands } from '../language/effects.js'
+import { budget, depthLimit, inputCounter, limits } from '../language/limits.js'
 
 export function entries(value, path) {
   return Object.entries(object(value === undefined ? {} : value, path))
 }
 
 export function visitGraph(keys, children, where) {
-  const done = new Set(),
+  const depths = new Map(),
     active = new Set(),
     trace = []
   function visit(key) {
-    if (done.has(key)) return
+    if (depths.has(key)) return depths.get(key)
     if (active.has(key))
       fail('CYCLE', where(key), 'цикл зависимостей', [...trace.slice(trace.indexOf(key)), key])
+    depthLimit(trace.length + 1, where(key))
     active.add(key)
     trace.push(key)
-    for (const child of children(key)) visit(child)
+    let depth = 1
+    for (const child of children(key)) depth = Math.max(depth, 1 + visit(child))
+    // Учитываем и уже проверенные поддеревья, независимо от порядка ключей в JSON.
+    depthLimit(depth, where(key))
     trace.pop()
     active.delete(key)
-    done.add(key)
+    depths.set(key, depth)
+    return depth
   }
   for (const key of keys) visit(key)
-  return [...done]
+  return [...depths.keys()]
 }
 
 export function parameters(raw, model, path) {
@@ -49,7 +55,7 @@ export function parameters(raw, model, path) {
   return result
 }
 
-function define(type, name, spec, relation, model) {
+function define(type, name, spec, relation, model, defaults) {
   const path = type.path + (relation ? '.relations.' : '.fields.') + name
   identifier(name, path)
   if (name === 'id') fail('NAME', path, 'id принадлежит экземпляру')
@@ -71,21 +77,24 @@ function define(type, name, spec, relation, model) {
     fail('SHAPE', path, 'constant применим только к calc')
   if ((options.min !== undefined || options.max !== undefined) && t !== 'Number')
     fail('TYPE', path, 'пределы доступны только для Number')
-  if (options.default !== undefined) decode(options.default, t, model, path + '.default')
+  if (options.default !== undefined) decode(options.default, t, model, path + '.default', undefined, defaults)
   const slot = base?.slot ?? type.fields.size
+  const paths = { ...base?.paths }
+  for (const key of Object.keys(raw)) paths[key] = relation || literalType(spec) ? path : path + '.' + key
   type.fields.set(name, {
     name,
     type: t,
     slot,
     relation,
     options,
+    paths,
     path,
     constant: !!options.constant,
     calc: computed ? options.calc : undefined,
   })
 }
 
-function declarations(type, raw, parent, model) {
+function declarations(type, raw, parent, model, defaults) {
   const { path } = type
   fields(
     raw,
@@ -109,18 +118,26 @@ function declarations(type, raw, parent, model) {
   type.ancestors = [type.name, ...(parent?.ancestors ?? [])]
   type.fields = new Map()
   for (const [name, def] of parent?.fields ?? []) type.fields.set(name, { ...def })
-  for (const [name, spec] of entries(raw.fields, path + '.fields')) define(type, name, spec, false, model)
+  for (const [name, spec] of entries(raw.fields, path + '.fields'))
+    define(type, name, spec, false, model, defaults)
   for (const [name, spec] of entries(raw.relations, path + '.relations'))
-    define(type, name, spec, true, model)
+    define(type, name, spec, true, model, defaults)
   type.slots = [...type.fields.values()]
+  type.origins = {}
   for (const key of ['actions', 'statuses', 'triggers', 'grants']) {
+    type.origins[key] = new Map(parent?.origins[key])
     type[key] = new Map(parent?.[key])
     for (const [name, def] of entries(raw[key], path + '.' + key)) {
       const at = path + '.' + key + '.' + name
       if (key === 'actions' || key === 'grants') name.split('.').forEach((part) => identifier(part, at))
       else identifier(name, at)
-      if (def === null && type[key].has(name)) type[key].delete(name)
-      else type[key].set(name, object(def, at))
+      if (def === null && type[key].has(name)) {
+        type[key].delete(name)
+        type.origins[key].delete(name)
+      } else {
+        type[key].set(name, object(def, at))
+        type.origins[key].set(name, at)
+      }
     }
   }
   type.grantTo = raw.grantTo ?? parent?.grantTo
@@ -164,13 +181,31 @@ export function defineSchema(project) {
     (key) => {
       const parent = types[key].extends
       if (parent === undefined) return []
+      if (typeof parent !== 'string') fail('TYPE', 'types.' + key + '.extends', 'нужно имя типа')
       if (!model.types.has(parent)) fail('TYPE', 'types.' + key + '.extends', 'нет родителя ' + parent)
       return [parent]
     },
     (key) => 'types.' + key + '.extends',
   )
-  for (const key of order)
-    declarations(model.types.get(key), types[key], model.types.get(types[key].extends), model)
+  // Короткое описание с множеством потомков может развернуться в очень большую схему.
+  const count = inputCounter()
+  // Счётчик проверки начальных значений живёт только до завершения компиляции.
+  const defaults = budget()
+  let members = 0
+  for (const key of order) {
+    const type = model.types.get(key)
+    declarations(type, types[key], model.types.get(types[key].extends), model, defaults)
+    count(type.ancestors, type.path)
+    for (const section of ['fields', 'actions', 'statuses', 'triggers', 'grants']) {
+      members += type[section].size
+      if (members > limits.members) fail('LIMIT', type.path, 'слишком много унаследованных описаний')
+      for (const [name, def] of type[section]) {
+        const path = type.path + '.' + section + '.' + name
+        count(name, path)
+        count(section === 'fields' ? def.options : def, path)
+      }
+    }
+  }
   for (const [name, raw] of entries(project.functions, 'functions')) {
     const path = 'functions.' + name
     identifier(name, path)

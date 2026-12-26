@@ -1,6 +1,7 @@
-import { ScriptSyntaxError } from './errors.js'
+import { fail, ScriptSyntaxError } from './errors.js'
+import { depthLimit, limits, validateInput } from './limits.js'
 
-// Строковый синтаксис NPScript и его JSON-дерево.
+// Строковый синтаксис NP Script и его JSON-дерево.
 // Приоритеты от слабого к сильному: ?: , || , && , сравнения , + - , * / % , унарные ! - , доступ к полю и вызов.
 
 const IDENT_START = /[\p{L}_]/u
@@ -28,7 +29,7 @@ const ONE_CHAR = new Set([
 const ASSIGN = new Set(['=', '+=', '-=', '*='])
 const LITERALS = { true: true, false: false, null: null }
 
-const BINARY = {
+export const BINARY = {
   '||': { prec: 2, name: 'or' },
   '&&': { prec: 3, name: 'and' },
   '==': { prec: 4, name: '==' },
@@ -48,6 +49,7 @@ function tokenize(src, path) {
   const tokens = []
   let i = 0
   while (i < src.length) {
+    if (tokens.length >= limits.tokens) fail('LIMIT', path, 'слишком много лексем в формуле')
     const ch = src[i]
     if (/\s/.test(ch)) {
       i += 1
@@ -57,6 +59,12 @@ function tokenize(src, path) {
       if (src[i] === '.' && /[0-9]/.test(src[i + 1] ?? '')) {
         i += 1
         while (i < src.length && /[0-9]/.test(src[i])) i += 1
+      }
+      if (src[i] === 'e' || src[i] === 'E') {
+        i++
+        if (src[i] === '-' || src[i] === '+') i++
+        if (!/[0-9]/.test(src[i] ?? '')) throw new ScriptSyntaxError('ожидалась степень числа', i, path)
+        while (i < src.length && /[0-9]/.test(src[i])) i++
       }
       if (i < src.length && IDENT_START.test(src[i])) {
         throw new ScriptSyntaxError(`неожиданный символ "${src[i]}" после числа`, i, path)
@@ -103,6 +111,7 @@ class Parser {
     this.path = path
     this.tokens = tokenize(src, path)
     this.index = 0
+    this.depth = 0
   }
 
   peek() {
@@ -135,6 +144,13 @@ class Parser {
   }
 
   parseExpr(minPrec = 1) {
+    depthLimit(++this.depth, this.path)
+    const node = this.parseBinary(minPrec)
+    this.depth--
+    return node
+  }
+
+  parseBinary(minPrec) {
     if (
       minPrec === 1 &&
       this.peek().type === 'ident' &&
@@ -166,14 +182,10 @@ class Parser {
   }
 
   parseUnary() {
-    if (this.isOp('!')) {
-      this.next()
-      return { not: [this.parseUnary()] }
-    }
-    if (this.isOp('-')) {
-      this.next()
-      const operand = this.parseUnary()
-      return typeof operand === 'number' ? -operand : { '-': [operand] }
+    const prefix = []
+    while (this.isOp('!') || this.isOp('-')) {
+      prefix.push(this.next().value)
+      depthLimit(prefix.length, this.path)
     }
     let node = this.parsePrimary()
     while (this.isOp('[') || this.isOp('.')) {
@@ -186,6 +198,10 @@ class Parser {
         if (key.type !== 'ident') this.fail('ожидалось имя поля', key)
         node = { get: [node, key.value] }
       }
+    }
+    while (prefix.length) {
+      if (prefix.pop() === '!') node = { not: [node] }
+      else node = typeof node === 'number' ? -node : { '-': [node] }
     }
     return node
   }
@@ -248,12 +264,13 @@ function isVarNode(node) {
 }
 
 function requireString(src, path) {
+  if (typeof src === 'string' && src.length > limits.formula) fail('LIMIT', path, 'слишком длинная формула')
   if (typeof src !== 'string' || src.trim() === '') {
     throw new ScriptSyntaxError('пустое выражение', 0, path)
   }
 }
 
-export function parseExpression(src, path = '') {
+export function parseExpression(src, path = '$') {
   requireString(src, path)
   const parser = new Parser(src, path)
   const tree = parser.parseExpr(1)
@@ -262,19 +279,19 @@ export function parseExpression(src, path = '') {
     parser.fail('присваивание допустимо только в эффектах')
   }
   parser.expectEnd()
-  return tree
+  return validateInput(tree, path)
 }
 
 // Строка эффекта: присваивание (=, +=, -=, *=) или вызов функции-эффекта.
-export function parseStatement(src, path = '') {
+export function parseStatement(src, path = '$') {
   requireString(src, path)
   const parser = new Parser(src, path)
-  const left = parser.parseExpr(1)
+  const left = validateInput(parser.parseExpr(1), path)
   const t = parser.peek()
   if (t.type === 'op' && ASSIGN.has(t.value)) {
     if (!isVarNode(left)) parser.fail('слева от присваивания должен быть путь вида target.value')
     parser.next()
-    const right = parser.parseExpr(1)
+    const right = validateInput(parser.parseExpr(1), path)
     parser.expectEnd()
     if (t.value === '=') return { set: [left, right] }
     if (t.value === '+=') return { add: [left, right] }
